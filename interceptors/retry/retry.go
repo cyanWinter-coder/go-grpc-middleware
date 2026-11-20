@@ -27,6 +27,9 @@ const (
 //
 // The default configuration of the interceptor is to not retry *at all*. This behaviour can be
 // changed through options (e.g. WithMax) on creation of the interceptor or on call (through grpc.CallOptions).
+//
+// When multiple retry interceptors are chained for the same logical call, the nested ones share
+// the attempt budget created by the outermost layer instead of multiplying the limits.
 func UnaryClientInterceptor(optFuncs ...CallOption) grpc.UnaryClientInterceptor {
 	intOpts := reuseOrNewWithCallOptions(defaultOptions, optFuncs)
 	return func(parentCtx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
@@ -36,6 +39,10 @@ func UnaryClientInterceptor(optFuncs ...CallOption) grpc.UnaryClientInterceptor 
 		if callOpts.max == 0 {
 			return invoker(parentCtx, method, req, reply, cc, grpcOpts...)
 		}
+		budget := retryBudgetFor(parentCtx, callOpts.max)
+		// Propagate the budget to nested retry interceptors down the chain.
+		parentCtx = ctxWithBudget(parentCtx, budget)
+
 		var lastErr error
 		for attempt := uint(0); attempt < callOpts.max; attempt++ {
 			if err := waitRetryBackoff(attempt, parentCtx, lastErr, callOpts); err != nil {
@@ -43,9 +50,15 @@ func UnaryClientInterceptor(optFuncs ...CallOption) grpc.UnaryClientInterceptor 
 			}
 			if attempt > 0 {
 				callOpts.onRetryCallback(parentCtx, attempt, lastErr)
+				if !budget.consumeRetry() {
+					// The shared budget of the outermost retry layer is exhausted.
+					return lastErr
+				}
 			}
 			callCtx, cancel := perCallContext(parentCtx, callOpts, attempt)
+			callOpts.attemptCallback.onStart(callCtx, attempt)
 			lastErr = invoker(callCtx, method, req, reply, cc, grpcOpts...)
+			callOpts.attemptCallback.onEnd(callCtx, attempt, lastErr)
 			// Cancel the context immediately after invoking the next call in the chain to avoid
 			// holing onto its memory until this function returns.
 			cancel()
@@ -81,6 +94,9 @@ func UnaryClientInterceptor(optFuncs ...CallOption) grpc.UnaryClientInterceptor 
 // Retry logic is available *only for ServerStreams*, i.e. 1:n streams, as the internal logic needs
 // to buffer the messages sent by the client. If retry is enabled on any other streams (ClientStreams,
 // BidiStreams), the retry interceptor will fail the call.
+//
+// When multiple retry interceptors are chained for the same logical call, the nested ones share
+// the attempt budget created by the outermost layer instead of multiplying the limits.
 func StreamClientInterceptor(optFuncs ...CallOption) grpc.StreamClientInterceptor {
 	intOpts := reuseOrNewWithCallOptions(defaultOptions, optFuncs)
 	return func(parentCtx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
@@ -93,6 +109,9 @@ func StreamClientInterceptor(optFuncs ...CallOption) grpc.StreamClientIntercepto
 		if desc.ClientStreams {
 			return nil, status.Error(codes.Unimplemented, "grpc_retry: cannot retry on ClientStreams, set grpc_retry.Disable()")
 		}
+		budget := retryBudgetFor(parentCtx, callOpts.max)
+		// Propagate the budget to nested retry interceptors down the chain.
+		parentCtx = ctxWithBudget(parentCtx, budget)
 
 		var lastErr error
 		for attempt := uint(0); attempt < callOpts.max; attempt++ {
@@ -101,36 +120,49 @@ func StreamClientInterceptor(optFuncs ...CallOption) grpc.StreamClientIntercepto
 			}
 			if attempt > 0 {
 				callOpts.onRetryCallback(parentCtx, attempt, lastErr)
-			}
-			var newStreamer grpc.ClientStream
-			newStreamer, lastErr = streamer(perStreamContext(parentCtx, callOpts, attempt), desc, cc, method, grpcOpts...)
-			if lastErr == nil {
-				retryingStreamer := &serverStreamingRetryingStream{
-					ClientStream: newStreamer,
-					callOpts:     callOpts,
-					parentCtx:    parentCtx,
-					streamerCall: func(ctx context.Context) (grpc.ClientStream, error) {
-						attempt++
-						return streamer(perStreamContext(ctx, callOpts, attempt), desc, cc, method, grpcOpts...)
-					},
-				}
-				return retryingStreamer, nil
-			}
-			if isContextError(lastErr) {
-				if parentCtx.Err() != nil {
-					logTrace(parentCtx, "grpc_retry attempt: %d, parent context error: %v", attempt, parentCtx.Err())
-					// its the parent context deadline or cancellation.
+				if !budget.consumeRetry() {
+					// The shared budget of the outermost retry layer is exhausted.
 					return nil, lastErr
-				} else if callOpts.perCallTimeout != 0 {
-					// We have set a perCallTimeout in the retry middleware, which would result in a context error if
-					// the deadline was exceeded, in which case try again.
-					logTrace(parentCtx, "grpc_retry attempt: %d, context error from retry call", attempt)
-					continue
 				}
 			}
-			if !isRetriable(lastErr, callOpts) {
-				return nil, lastErr
+			streamCtx := perStreamContext(parentCtx, callOpts, attempt)
+			callOpts.attemptCallback.onStart(streamCtx, attempt)
+			newStreamer, err := streamer(streamCtx, desc, cc, method, grpcOpts...)
+			if err != nil {
+				callOpts.attemptCallback.onEnd(streamCtx, attempt, err)
+				lastErr = err
+				if isContextError(err) {
+					if parentCtx.Err() != nil {
+						logTrace(parentCtx, "grpc_retry attempt: %d, parent context error: %v", attempt, parentCtx.Err())
+						// its the parent context deadline or cancellation.
+						return nil, err
+					} else if callOpts.perCallTimeout != 0 {
+						// We have set a perCallTimeout in the retry middleware, which would result in a context error if
+						// the deadline was exceeded, in which case try again.
+						logTrace(parentCtx, "grpc_retry attempt: %d, context error from retry call", attempt)
+						continue
+					}
+				}
+				if !isRetriable(err, callOpts) {
+					return nil, err
+				}
+				continue
 			}
+			// The stream was created: balance the onStart callback with onEnd once it is replaced or
+			// terminates, so downstream interceptors never see an unclosed attempt.
+			callOpts.attemptCallback.onEnd(streamCtx, attempt, nil)
+			retryingStreamer := &serverStreamingRetryingStream{
+				ClientStream: newStreamer,
+				callOpts:     callOpts,
+				parentCtx:    parentCtx,
+				budget:       budget,
+				desc:         desc,
+				cc:           cc,
+				method:       method,
+				streamer:     streamer,
+				grpcOpts:     grpcOpts,
+			}
+			return retryingStreamer, nil
 		}
 		return nil, lastErr
 	}
@@ -145,7 +177,12 @@ type serverStreamingRetryingStream struct {
 	wasClosedSend bool  // indicates that CloseSend was closed
 	parentCtx     context.Context
 	callOpts      *options
-	streamerCall  func(ctx context.Context) (grpc.ClientStream, error)
+	budget        *retryBudget
+	desc          *grpc.StreamDesc
+	cc            *grpc.ClientConn
+	method        string
+	streamer      grpc.Streamer
+	grpcOpts      []grpc.CallOption
 	mu            sync.RWMutex
 }
 
@@ -194,12 +231,22 @@ func (s *serverStreamingRetryingStream) RecvMsg(m any) error {
 	}
 	// We start off from attempt 1, because zeroth was already made on normal SendMsg().
 	for attempt := uint(1); attempt < s.callOpts.max; attempt++ {
+		// A cancelled parent context must stop further attempts and backoff immediately.
+		if err := s.parentCtx.Err(); err != nil {
+			logTrace(s.parentCtx, "grpc_retry parent context error: %v", err)
+			return contextErrToGrpcErr(err)
+		}
 		if err := waitRetryBackoff(attempt, s.parentCtx, lastErr, s.callOpts); err != nil {
 			return err
 		}
 		s.callOpts.onRetryCallback(s.parentCtx, attempt, lastErr)
-		newStream, err := s.reestablishStreamAndResendBuffer(s.parentCtx)
+		if !s.budget.consumeRetry() {
+			// The shared budget of the outermost retry layer is exhausted.
+			return lastErr
+		}
+		newStream, err := s.reestablishStreamAndResendBuffer(attempt)
 		if err != nil {
+			lastErr = err
 			// Retry dial and transport errors of establishing stream as grpc doesn't retry.
 			if isRetriable(err, s.callOpts) {
 				continue
@@ -207,6 +254,9 @@ func (s *serverStreamingRetryingStream) RecvMsg(m any) error {
 			return err
 		}
 
+		// Close the stream that served the failed attempt before replacing it, so no
+		// connection or downstream resource outlives its attempt.
+		closeClientStream(s.getStream())
 		s.setStream(newStream)
 		attemptRetry, lastErr = s.receiveMsgAndIndicateRetry(m)
 
@@ -236,26 +286,55 @@ func (s *serverStreamingRetryingStream) receiveMsgAndIndicateRetry(m any) (bool,
 	return isRetriable(err, s.callOpts), err
 }
 
-func (s *serverStreamingRetryingStream) reestablishStreamAndResendBuffer(callCtx context.Context) (grpc.ClientStream, error) {
-	s.mu.RLock()
-	bufferedSends := s.bufferedSends
-	s.mu.RUnlock()
-	newStream, err := s.streamerCall(callCtx)
+// reestablishStreamAndResendBuffer creates a replacement stream and replays the buffered
+// outgoing messages. The attempt lifecycle callbacks are invoked in pairs around the whole
+// establishment. On any failure the freshly created stream is closed so that no header,
+// stream or connection leaks.
+func (s *serverStreamingRetryingStream) reestablishStreamAndResendBuffer(attempt uint) (grpc.ClientStream, error) {
+	streamCtx := perStreamContext(s.parentCtx, s.callOpts, attempt)
+	s.callOpts.attemptCallback.onStart(streamCtx, attempt)
+	newStream, err := s.streamer(streamCtx, s.desc, s.cc, s.method, s.grpcOpts...)
 	if err != nil {
-		logTrace(callCtx, "grpc_retry failed redialing new stream: %v", err)
+		s.callOpts.attemptCallback.onEnd(streamCtx, attempt, err)
+		logTrace(streamCtx, "grpc_retry failed redialing new stream: %v", err)
 		return nil, err
 	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			closeClientStream(newStream)
+			s.callOpts.attemptCallback.onEnd(streamCtx, attempt, err)
+		}
+	}()
+
+	s.mu.RLock()
+	bufferedSends := s.bufferedSends
+	wasClosedSend := s.wasClosedSend
+	s.mu.RUnlock()
 	for _, msg := range bufferedSends {
-		if err := newStream.SendMsg(msg); err != nil {
-			logTrace(callCtx, "grpc_retry failed resending message: %v", err)
+		if err = newStream.SendMsg(msg); err != nil {
+			logTrace(streamCtx, "grpc_retry failed resending message: %v", err)
 			return nil, err
 		}
 	}
-	if err := newStream.CloseSend(); err != nil {
-		logTrace(callCtx, "grpc_retry failed CloseSend on new stream %v", err)
-		return nil, err
+	if wasClosedSend {
+		if err = newStream.CloseSend(); err != nil {
+			logTrace(streamCtx, "grpc_retry failed CloseSend on new stream %v", err)
+			return nil, err
+		}
 	}
+	succeeded = true
+	s.callOpts.attemptCallback.onEnd(streamCtx, attempt, nil)
 	return newStream, nil
+}
+
+// closeClientStream releases the resources of an attempt that is no longer used. Errors are
+// irrelevant at teardown time and closing an already closed stream is harmless.
+func closeClientStream(cs grpc.ClientStream) {
+	if cs == nil {
+		return
+	}
+	_ = cs.CloseSend()
 }
 
 func waitRetryBackoff(attempt uint, parentCtx context.Context, lastErr error, callOpts *options) error {
@@ -266,17 +345,22 @@ func waitRetryBackoff(attempt uint, parentCtx context.Context, lastErr error, ca
 			waitTime = d
 		}
 	}
-	if waitTime > 0 {
-		logTrace(parentCtx, "grpc_retry attempt: %d, backoff for %v", attempt, waitTime)
-		timer := time.NewTimer(waitTime)
-		select {
-		case <-parentCtx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
+	if waitTime <= 0 {
+		// Even without a backoff, a cancelled parent context must not start another attempt.
+		if parentCtx.Err() != nil {
 			return contextErrToGrpcErr(parentCtx.Err())
-		case <-timer.C:
 		}
+		return nil
+	}
+	logTrace(parentCtx, "grpc_retry attempt: %d, backoff for %v", attempt, waitTime)
+	timer := time.NewTimer(waitTime)
+	select {
+	case <-parentCtx.Done():
+		if !timer.Stop() {
+			<-timer.C
+		}
+		return contextErrToGrpcErr(parentCtx.Err())
+	case <-timer.C:
 	}
 	return nil
 }

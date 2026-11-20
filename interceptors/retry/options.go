@@ -42,6 +42,32 @@ type BackoffFunc func(ctx context.Context, attempt uint) time.Duration
 // OnRetryCallback is the type of function called when a retry occurs.
 type OnRetryCallback func(ctx context.Context, attempt uint, err error)
 
+// AttemptCallback is invoked once per stream or unary attempt of a logical call.
+//
+// OnAttemptStart and OnAttemptEnd are always called in pairs for every attempt
+// that was started, including the initial one. OnAttemptEnd receives the error
+// the attempt finished with, or nil when it succeeded. They are meant for
+// accounting that must be balanced, e.g. acquiring and releasing per-attempt
+// budgets or resources of interceptors further down the chain.
+type AttemptCallback struct {
+	// OnAttemptStart is called before the attempt is dispatched.
+	OnAttemptStart func(ctx context.Context, attempt uint)
+	// OnAttemptEnd is called once the attempt has finished, with its result.
+	OnAttemptEnd func(ctx context.Context, attempt uint, err error)
+}
+
+func (c AttemptCallback) onStart(ctx context.Context, attempt uint) {
+	if c.OnAttemptStart != nil {
+		c.OnAttemptStart(ctx, attempt)
+	}
+}
+
+func (c AttemptCallback) onEnd(ctx context.Context, attempt uint, err error) {
+	if c.OnAttemptEnd != nil {
+		c.OnAttemptEnd(ctx, attempt, err)
+	}
+}
+
 // RetriableFunc denotes a family of functions that control which error should be retried.
 type RetriableFunc func(err error) bool
 
@@ -75,6 +101,19 @@ func WithBackoff(bf BackoffFunc) CallOption {
 func WithOnRetryCallback(fn OnRetryCallback) CallOption {
 	return CallOption{applyFunc: func(o *options) {
 		o.onRetryCallback = fn
+	}}
+}
+
+// WithAttemptCallback sets the callbacks invoked around every attempt of a logical call.
+//
+// The start and end callbacks are always invoked in pairs, including for the
+// initial attempt and for attempts that fail while the stream is being
+// (re)established. This makes them safe to use for accounting that must be
+// balanced, such as per-attempt budgets or resources of interceptors further
+// down the chain.
+func WithAttemptCallback(cb AttemptCallback) CallOption {
+	return CallOption{applyFunc: func(o *options) {
+		o.attemptCallback = cb
 	}}
 }
 
@@ -120,6 +159,7 @@ type options struct {
 	includeHeader   bool
 	backoffFunc     BackoffFunc
 	onRetryCallback OnRetryCallback
+	attemptCallback AttemptCallback
 	retriableFunc   RetriableFunc
 }
 

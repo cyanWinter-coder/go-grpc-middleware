@@ -47,3 +47,13 @@ func main() {
 - `retry.WithPerRetryTimeout(timeout time.Duration)`: Sets the timeout for each retry attempt.
 - `retry.WithBackoff(backoffFunc retry.BackoffFunc)`: Sets a custom backoff strategy.
 - `retry.WithCodes(codes ...codes.Code)`: Specifies the gRPC response codes that should trigger a retry.
+- `retry.WithOnRetryCallback(fn retry.OnRetryCallback)`: Invoked before each retry.
+- `retry.WithAttemptCallback(cb retry.AttemptCallback)`: Invokes `OnAttemptStart` and `OnAttemptEnd` in pairs around every attempt, including the initial one. Use it for per-attempt accounting (e.g. budgets or resources of downstream interceptors) that must be balanced.
+
+### Retry Lifecycle
+
+One logical call has one shared attempt budget. If several retry interceptors are chained for
+the same call, every layer consumes the budget created by the outermost layer rather than
+multiplying the per-layer limits. Cancelling the context interrupts the backoff immediately and
+stops further attempts; when a stream is retried, the previous stream and any failed
+replacement stream are closed before the next attempt proceeds.
