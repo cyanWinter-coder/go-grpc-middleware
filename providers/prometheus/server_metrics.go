@@ -4,6 +4,8 @@
 package prometheus
 
 import (
+	"sync"
+
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors"
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
@@ -21,6 +23,20 @@ type ServerMetrics struct {
 	serverHandledHistogram *prometheus.HistogramVec
 	// contextLabelNames stores the names of context labels
 	contextLabelNames []string
+
+	// mu guards the bundle, the vectors above and lifecycle against a
+	// concurrent SetLabelSchema or Stop.
+	mu sync.RWMutex
+	// bundle is the current label schema together with every vector built from
+	// it. Reporters resolve against this pointer and may only commit while it is
+	// still current.
+	bundle *metricBundle
+	// lifecycle tracks in-flight RPC transactions so Stop can cut off new work
+	// and release allocated state.
+	lifecycle *lifecycle
+	// config is retained so a label schema migration can rebuild the same
+	// metric families under the new labels.
+	config serverMetricsConfig
 }
 
 // NewServerMetrics returns a new ServerMetrics object that has server interceptor methods.
@@ -30,82 +46,120 @@ func NewServerMetrics(opts ...ServerMetricsOption) *ServerMetrics {
 	var config serverMetricsConfig
 	config.apply(opts)
 
-	// Build label names by combining default labels with context labels
-	defaultLabels := []string{"grpc_type", "grpc_service", "grpc_method"}
-	defaultLabelsWithCode := []string{"grpc_type", "grpc_service", "grpc_method", "grpc_code"}
+	m := &ServerMetrics{
+		config:    config,
+		lifecycle: newLifecycle(),
+	}
+	m.bundle = m.buildBundle(newLabelSchema(config.contextLabels))
+	m.publish(m.bundle)
+	return m
+}
 
-	startedLabels := append(defaultLabels, config.contextLabels...)
-	handledLabels := append(defaultLabelsWithCode, config.contextLabels...)
-	streamLabels := append(defaultLabels, config.contextLabels...)
-
-	// Create histogram if enabled
-	var serverHandledHistogram *prometheus.HistogramVec
+// buildBundle creates every server vector from the given schema.
+func (m *ServerMetrics) buildBundle(schema *labelSchema) *metricBundle {
+	config := m.config
+	b := &metricBundle{
+		schema: schema,
+		started: prometheus.NewCounterVec(
+			*config.counterOpts.apply(&prometheus.CounterOpts{
+				Name: "grpc_server_started_total",
+				Help: "Total number of RPCs started on the server.",
+			}), schema.startedLabels(),
+		),
+		handled: prometheus.NewCounterVec(
+			*config.counterOpts.apply(&prometheus.CounterOpts{
+				Name: "grpc_server_handled_total",
+				Help: "Total number of RPCs completed on the server, regardless of success or failure.",
+			}), schema.handledLabels(),
+		),
+		msgReceived: prometheus.NewCounterVec(
+			*config.counterOpts.apply(&prometheus.CounterOpts{
+				Name: "grpc_server_msg_received_total",
+				Help: "Total number of RPC stream messages received on the server.",
+			}), schema.streamLabels(),
+		),
+		msgSent: prometheus.NewCounterVec(
+			*config.counterOpts.apply(&prometheus.CounterOpts{
+				Name: "grpc_server_msg_sent_total",
+				Help: "Total number of gRPC stream messages sent by the server.",
+			}), schema.streamLabels(),
+		),
+	}
 	if config.enableHistogram {
-		histogramLabels := append(defaultLabels, config.contextLabels...)
-		serverHandledHistogram = prometheus.NewHistogramVec(
+		b.handledHistogram = prometheus.NewHistogramVec(
 			histogramOptions(config.histogramOpts).apply(&prometheus.HistogramOpts{
 				Name:    "grpc_server_handling_seconds",
 				Help:    "Histogram of response latency (seconds) of gRPC that had been application-level handled by the server.",
 				Buckets: prometheus.DefBuckets,
 			}),
-			histogramLabels,
+			schema.streamLabels(),
 		)
 	}
+	return b
+}
 
-	return &ServerMetrics{
-		serverStartedCounter: prometheus.NewCounterVec(
-			*config.counterOpts.apply(&prometheus.CounterOpts{
-				Name: "grpc_server_started_total",
-				Help: "Total number of RPCs started on the server.",
-			}), startedLabels,
-		),
-		serverHandledCounter: prometheus.NewCounterVec(
-			*config.counterOpts.apply(&prometheus.CounterOpts{
-				Name: "grpc_server_handled_total",
-				Help: "Total number of RPCs completed on the server, regardless of success or failure.",
-			}), handledLabels,
-		),
-		serverStreamMsgReceived: prometheus.NewCounterVec(
-			*config.counterOpts.apply(&prometheus.CounterOpts{
-				Name: "grpc_server_msg_received_total",
-				Help: "Total number of RPC stream messages received on the server.",
-			}), streamLabels,
-		),
-		serverStreamMsgSent: prometheus.NewCounterVec(
-			*config.counterOpts.apply(&prometheus.CounterOpts{
-				Name: "grpc_server_msg_sent_total",
-				Help: "Total number of gRPC stream messages sent by the server.",
-			}), streamLabels,
-		),
-		serverHandledHistogram: serverHandledHistogram,
-		contextLabelNames:      config.contextLabels,
-	}
+// publish installs b as the current bundle and mirrors its vectors in the
+// struct fields kept for compatibility with existing callers and tests.
+func (m *ServerMetrics) publish(b *metricBundle) {
+	m.serverStartedCounter = b.started
+	m.serverHandledCounter = b.handled
+	m.serverStreamMsgReceived = b.msgReceived
+	m.serverStreamMsgSent = b.msgSent
+	m.serverHandledHistogram = b.handledHistogram
+	m.contextLabelNames = b.schema.contextLabels
+	m.bundle = b
+}
+
+// current returns the bundle reporters must resolve against. The returned
+// pointer identifies an immutable schema version.
+func (m *ServerMetrics) current() *metricBundle {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.bundle
+}
+
+// SetLabelSchema replaces the dynamic label schema of the collection.
+//
+// The new schema is built as a new schema version and swapped in atomically.
+// Reporters already provisioned under the previous version detect the mismatch
+// at their commit point and roll back their uncommitted work, so a schema
+// migration never produces duplicate series for the same RPC. Pre-registered
+// (empty) series from InitializeMetrics should be called again after a migration.
+func (m *ServerMetrics) SetLabelSchema(labelNames ...string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b := m.buildBundle(newLabelSchema(labelNames))
+	m.publish(b)
+}
+
+// LabelSchema returns a copy of the current dynamic label names.
+func (m *ServerMetrics) LabelSchema() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]string, len(m.contextLabelNames))
+	copy(out, m.contextLabelNames)
+	return out
+}
+
+// Stop cuts off new metric work and deterministically releases in-flight
+// transactions. Any RPC provisioned before Stop is rolled back if it has not
+// committed; new RPCs are not reported. It is idempotent.
+func (m *ServerMetrics) Stop() {
+	m.lifecycle.stop()
 }
 
 // Describe sends the super-set of all possible descriptors of metrics
 // collected by this Collector to the provided channel and returns once
 // the last descriptor has been sent.
 func (m *ServerMetrics) Describe(ch chan<- *prometheus.Desc) {
-	m.serverStartedCounter.Describe(ch)
-	m.serverHandledCounter.Describe(ch)
-	m.serverStreamMsgReceived.Describe(ch)
-	m.serverStreamMsgSent.Describe(ch)
-	if m.serverHandledHistogram != nil {
-		m.serverHandledHistogram.Describe(ch)
-	}
+	m.current().describe(ch)
 }
 
 // Collect is called by the Prometheus registry when collecting
 // metrics. The implementation sends each collected metric via the
 // provided channel and returns once the last metric has been sent.
 func (m *ServerMetrics) Collect(ch chan<- prometheus.Metric) {
-	m.serverStartedCounter.Collect(ch)
-	m.serverHandledCounter.Collect(ch)
-	m.serverStreamMsgReceived.Collect(ch)
-	m.serverStreamMsgSent.Collect(ch)
-	if m.serverHandledHistogram != nil {
-		m.serverHandledHistogram.Collect(ch)
-	}
+	m.current().collect(ch)
 }
 
 // InitializeMetrics initializes all metrics, with their appropriate null
@@ -114,38 +168,36 @@ func (m *ServerMetrics) Collect(ch chan<- prometheus.Metric) {
 // NOTE: This might add significant cardinality and might not be needed in future version of Prometheus (created timestamp).
 func (m *ServerMetrics) InitializeMetrics(server reflection.ServiceInfoProvider) {
 	serviceInfo := server.GetServiceInfo()
+	b := m.current()
 	for serviceName, info := range serviceInfo {
 		for _, mInfo := range info.Methods {
-			m.preRegisterMethod(serviceName, &mInfo)
+			m.preRegisterMethod(b, serviceName, &mInfo)
 		}
 	}
 }
 
 // preRegisterMethod is invoked on Register of a Server, allowing all gRPC services labels to be pre-populated.
-func (m *ServerMetrics) preRegisterMethod(serviceName string, mInfo *grpc.MethodInfo) {
+func (m *ServerMetrics) preRegisterMethod(b *metricBundle, serviceName string, mInfo *grpc.MethodInfo) {
 	methodName := mInfo.Name
 	methodType := string(typeFromMethodInfo(mInfo))
 
 	// Create empty context label values for pre-registration
-	contextLabels := make([]string, len(m.contextLabelNames))
-	for i := range contextLabels {
-		contextLabels[i] = ""
-	}
+	contextLabels := make([]string, len(b.schema.contextLabels))
 
 	// Build complete label value arrays
-	startedLabels := append([]string{methodType, serviceName, methodName}, contextLabels...)
-	streamLabels := append([]string{methodType, serviceName, methodName}, contextLabels...)
+	startedLabels := joinLabelValues([]string{methodType, serviceName, methodName}, contextLabels)
+	streamLabels := joinLabelValues([]string{methodType, serviceName, methodName}, contextLabels)
 
 	// These are just references (no increments), as just referencing will create the labels but not set values.
-	_, _ = m.serverStartedCounter.GetMetricWithLabelValues(startedLabels...)
-	_, _ = m.serverStreamMsgReceived.GetMetricWithLabelValues(streamLabels...)
-	_, _ = m.serverStreamMsgSent.GetMetricWithLabelValues(streamLabels...)
-	if m.serverHandledHistogram != nil {
-		_, _ = m.serverHandledHistogram.GetMetricWithLabelValues(streamLabels...)
+	_, _ = b.started.GetMetricWithLabelValues(startedLabels...)
+	_, _ = b.msgReceived.GetMetricWithLabelValues(streamLabels...)
+	_, _ = b.msgSent.GetMetricWithLabelValues(streamLabels...)
+	if b.handledHistogram != nil {
+		_, _ = b.handledHistogram.GetMetricWithLabelValues(streamLabels...)
 	}
 	for _, code := range interceptors.AllCodes {
-		handledLabelsWithCode := append([]string{methodType, serviceName, methodName, code.String()}, contextLabels...)
-		_, _ = m.serverHandledCounter.GetMetricWithLabelValues(handledLabelsWithCode...)
+		handledLabelsWithCode := joinLabelValues([]string{methodType, serviceName, methodName, code.String()}, contextLabels)
+		_, _ = b.handled.GetMetricWithLabelValues(handledLabelsWithCode...)
 	}
 }
 
