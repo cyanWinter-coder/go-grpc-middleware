@@ -25,13 +25,48 @@ type RecoveryHandlerFuncContext func(ctx context.Context, p any) (err error)
 func UnaryServerInterceptor(opts ...Option) grpc.UnaryServerInterceptor {
 	o := evaluateOptions(opts)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (_ any, err error) {
+		if !o.guarded() {
+			// Original fast path: no extra state on the normal path.
+			defer func() {
+				if r := recover(); r != nil {
+					err = recoverFrom(ctx, r, o.recoveryHandlerFunc)
+				}
+			}()
+			return handler(ctx, req)
+		}
+
+		token := newCommitToken()
+		policy := o.effectivePolicy()
 		defer func() {
-			if r := recover(); r != nil {
-				err = recoverFrom(ctx, r, o.recoveryHandlerFunc)
+			r := recover()
+			if r == nil {
+				return
 			}
+			// Claim the single settlement before running the policy. A nested guarded
+			// component that already settled the RPC loses the claim and just returns the
+			// committed result, so the policy and observer run exactly once.
+			if !token.claimSettlement() {
+				if existing := token.settledError(); existing != nil {
+					err = existing
+				}
+				return
+			}
+			settled := policy.Recover(ctx, PanicEvent{
+				Phase:      PhaseHandler,
+				Panic:      r,
+				Stack:      captureStack(),
+				FullMethod: info.FullMethod,
+			})
+			token.resolve(settled)
+			err = settled
 		}()
 
-		return handler(ctx, req)
+		resp, err := handler(ctx, req)
+		if err == nil {
+			// Normal completion publishes the result only while the token is active.
+			token.tryCommit()
+		}
+		return resp, err
 	}
 }
 
@@ -39,13 +74,42 @@ func UnaryServerInterceptor(opts ...Option) grpc.UnaryServerInterceptor {
 func StreamServerInterceptor(opts ...Option) grpc.StreamServerInterceptor {
 	o := evaluateOptions(opts)
 	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+		if !o.guarded() {
+			// Original fast path: no extra state on the normal path.
+			defer func() {
+				if r := recover(); r != nil {
+					err = recoverFrom(stream.Context(), r, o.recoveryHandlerFunc)
+				}
+			}()
+			return handler(srv, stream)
+		}
+
+		token := newCommitToken()
+		policy := o.effectivePolicy()
+		guarded := newGuardedServerStream(stream, token, policy, info.FullMethod)
 		defer func() {
-			if r := recover(); r != nil {
-				err = recoverFrom(stream.Context(), r, o.recoveryHandlerFunc)
+			r := recover()
+			if r == nil {
+				return
 			}
+			// A stream-level panic already rolled back the snapshot and settled the RPC inside
+			// the guard. Return its committed error rather than settling a second time.
+			if sp, ok := r.(streamPanic); ok {
+				err = sp.committedError()
+				return
+			}
+			// The handler panicked directly: settleHandler funnels through the same single-commit
+			// path, so an already settled token makes this a no-op.
+			err = guarded.settleHandler(r)
 		}()
 
-		return handler(srv, stream)
+		err = handler(srv, guarded)
+		if err == nil {
+			// Normal completion: commit only while active. An invalidated token means a panic
+			// already produced the terminal result, so a late nil return cannot overwrite it.
+			token.tryCommit()
+		}
+		return err
 	}
 }
 

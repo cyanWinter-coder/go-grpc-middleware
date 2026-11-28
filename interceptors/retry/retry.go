@@ -107,12 +107,18 @@ func StreamClientInterceptor(optFuncs ...CallOption) grpc.StreamClientIntercepto
 			if lastErr == nil {
 				retryingStreamer := &serverStreamingRetryingStream{
 					ClientStream: newStreamer,
+					epoch:        1,
+					attempt:      0,
 					callOpts:     callOpts,
 					parentCtx:    parentCtx,
-					streamerCall: func(ctx context.Context) (grpc.ClientStream, error) {
-						attempt++
-						return streamer(perStreamContext(ctx, callOpts, attempt), desc, cc, method, grpcOpts...)
-					},
+					streamerCall: nil, // set below
+				}
+				retryingStreamer.streamerCall = func(ctx context.Context) (grpc.ClientStream, error) {
+					retryingStreamer.mu.Lock()
+					retryingStreamer.attempt++
+					next := retryingStreamer.attempt
+					retryingStreamer.mu.Unlock()
+					return streamer(perStreamContext(ctx, callOpts, uint(next)), desc, cc, method, grpcOpts...)
 				}
 				return retryingStreamer, nil
 			}
@@ -139,6 +145,11 @@ func StreamClientInterceptor(optFuncs ...CallOption) grpc.StreamClientIntercepto
 // type serverStreamingRetryingStream is the implementation of grpc.ClientStream that acts as a
 // proxy to the underlying call. If any of the RecvMsg() calls fail, it will try to reestablish
 // a new ClientStream according to the retry policy.
+//
+// The stream is guarded by an epoch: every reestablishment increments it, so a response that
+// arrives late from an abandoned attempt can never be delivered after a newer attempt started.
+// Once the parent context is cancelled or the stream reaches a terminal state the stream is
+// closed and no retry can reactivate it.
 type serverStreamingRetryingStream struct {
 	grpc.ClientStream
 	bufferedSends []any // single message that the client can sen
@@ -147,11 +158,18 @@ type serverStreamingRetryingStream struct {
 	callOpts      *options
 	streamerCall  func(ctx context.Context) (grpc.ClientStream, error)
 	mu            sync.RWMutex
+	epoch         uint64
+	attempt       uint64 // monotonically increasing attempt number, guarded by mu
+	closed        bool
+	terminalErr   error // result of the terminal RecvMsg path, guarded by mu
+	closeSendErr  error // result of the single CloseSend call, guarded by closeOnce/mu
+	closeOnce     sync.Once
 }
 
 func (s *serverStreamingRetryingStream) setStream(clientStream grpc.ClientStream) {
 	s.mu.Lock()
 	s.ClientStream = clientStream
+	s.epoch++
 	s.mu.Unlock()
 }
 
@@ -161,18 +179,54 @@ func (s *serverStreamingRetryingStream) getStream() grpc.ClientStream {
 	return s.ClientStream
 }
 
+// isClosed reports whether the stream reached a terminal state. A closed stream is never
+// reactivated: every further operation is rejected as an idempotent no-op.
+func (s *serverStreamingRetryingStream) isClosed() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.closed
+}
+
+func (s *serverStreamingRetryingStream) markClosed(err error) {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		s.terminalErr = err
+	}
+	s.mu.Unlock()
+}
+
 func (s *serverStreamingRetryingStream) SendMsg(m any) error {
+	if s.isClosed() {
+		return s.terminalError()
+	}
 	s.mu.Lock()
 	s.bufferedSends = append(s.bufferedSends, m)
 	s.mu.Unlock()
 	return s.getStream().SendMsg(m)
 }
 
+// CloseSend is idempotent: the first call is forwarded to the active stream, repeated calls
+// return the recorded result without touching any (possibly replaced) underlying stream.
 func (s *serverStreamingRetryingStream) CloseSend() error {
-	s.mu.Lock()
-	s.wasClosedSend = true
-	s.mu.Unlock()
-	return s.getStream().CloseSend()
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.wasClosedSend = true
+		s.mu.Unlock()
+		err := s.getStream().CloseSend()
+		s.mu.Lock()
+		s.closeSendErr = err
+		s.mu.Unlock()
+	})
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.closeSendErr
+}
+
+func (s *serverStreamingRetryingStream) terminalError() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.terminalErr
 }
 
 func (s *serverStreamingRetryingStream) Header() (grpcMetadata.MD, error) {
@@ -188,13 +242,29 @@ func (s *serverStreamingRetryingStream) Context() context.Context {
 }
 
 func (s *serverStreamingRetryingStream) RecvMsg(m any) error {
+	if s.isClosed() {
+		// Idempotent terminal read: a stream that already settled never reactivates.
+		return s.terminalError()
+	}
 	attemptRetry, lastErr := s.receiveMsgAndIndicateRetry(m)
 	if !attemptRetry {
+		// Hard failure or clean EOF: freeze the terminal state so late goroutines cannot
+		// trigger another dial through this stream.
+		if lastErr != nil {
+			s.markClosed(lastErr)
+		}
 		return lastErr // success or hard failure
 	}
 	// We start off from attempt 1, because zeroth was already made on normal SendMsg().
 	for attempt := uint(1); attempt < s.callOpts.max; attempt++ {
+		// A cancelled parent cannot be reactivated: stop retrying and commit the error.
+		if s.parentCtx.Err() != nil {
+			err := contextErrToGrpcErr(s.parentCtx.Err())
+			s.markClosed(err)
+			return err
+		}
 		if err := waitRetryBackoff(attempt, s.parentCtx, lastErr, s.callOpts); err != nil {
+			s.markClosed(err)
 			return err
 		}
 		s.callOpts.onRetryCallback(s.parentCtx, attempt, lastErr)
@@ -204,6 +274,7 @@ func (s *serverStreamingRetryingStream) RecvMsg(m any) error {
 			if isRetriable(err, s.callOpts) {
 				continue
 			}
+			s.markClosed(err)
 			return err
 		}
 
@@ -211,14 +282,31 @@ func (s *serverStreamingRetryingStream) RecvMsg(m any) error {
 		attemptRetry, lastErr = s.receiveMsgAndIndicateRetry(m)
 
 		if !attemptRetry {
+			if lastErr != nil {
+				s.markClosed(lastErr)
+			}
 			return lastErr
 		}
 	}
+	s.markClosed(lastErr)
 	return lastErr
 }
 
+// receiveMsgAndIndicateRetry reads from the currently active stream, tagging the result with
+// the epoch it belongs to. A response that lands after the stream was replaced is stale and is
+// discarded rather than delivered against the newer attempt.
 func (s *serverStreamingRetryingStream) receiveMsgAndIndicateRetry(m any) (bool, error) {
-	err := s.getStream().RecvMsg(m)
+	s.mu.RLock()
+	stream := s.ClientStream
+	epoch := s.epoch
+	s.mu.RUnlock()
+
+	err := stream.RecvMsg(m)
+	if s.isStale(epoch) {
+		// The underlying attempt was replaced while blocked in RecvMsg: this message or error
+		// belongs to an abandoned attempt and must not become the caller's result.
+		return true, status.Error(codes.Unavailable, "grpc_retry: stale response from superseded attempt")
+	}
 	if err == nil || errors.Is(err, io.EOF) {
 		return false, err
 	}
@@ -236,6 +324,13 @@ func (s *serverStreamingRetryingStream) receiveMsgAndIndicateRetry(m any) (bool,
 	return isRetriable(err, s.callOpts), err
 }
 
+// isStale reports whether epoch is older than the current stream epoch.
+func (s *serverStreamingRetryingStream) isStale(epoch uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return epoch != s.epoch
+}
+
 func (s *serverStreamingRetryingStream) reestablishStreamAndResendBuffer(callCtx context.Context) (grpc.ClientStream, error) {
 	s.mu.RLock()
 	bufferedSends := s.bufferedSends
@@ -245,6 +340,14 @@ func (s *serverStreamingRetryingStream) reestablishStreamAndResendBuffer(callCtx
 		logTrace(callCtx, "grpc_retry failed redialing new stream: %v", err)
 		return nil, err
 	}
+	ok := false
+	defer func() {
+		// On any failure to reattach the stream, release it so the attempt and its resources
+		// do not outlive the retry that abandoned it.
+		if !ok {
+			newStream.CloseSend()
+		}
+	}()
 	for _, msg := range bufferedSends {
 		if err := newStream.SendMsg(msg); err != nil {
 			logTrace(callCtx, "grpc_retry failed resending message: %v", err)
@@ -255,6 +358,7 @@ func (s *serverStreamingRetryingStream) reestablishStreamAndResendBuffer(callCtx
 		logTrace(callCtx, "grpc_retry failed CloseSend on new stream %v", err)
 		return nil, err
 	}
+	ok = true
 	return newStream, nil
 }
 
