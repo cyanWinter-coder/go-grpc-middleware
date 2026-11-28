@@ -98,6 +98,30 @@ func (s *AuthTestSuite) TestUnary_BadAuth() {
 	s.Assert().Equal(codes.PermissionDenied, status.Code(err), "must error with permission denied")
 }
 
+func (s *AuthTestSuite) TestUnary_RepeatedAuthorizationHeaderRejected() {
+	// A second authorization header must not be ignored in favor of the first one:
+	// that would let an extra credential travel past the auth decision.
+	md := grpcMetadata.Pairs(
+		"authorization", fmt.Sprintf("bearer %v", commonAuthToken),
+		"authorization", fmt.Sprintf("bearer %v", commonAuthToken),
+	)
+	_, err := s.Client.Ping(metadata.MD(md).ToOutgoing(s.SimpleCtx()), testpb.GoodPing)
+	s.Require().Error(err, "there must be an error")
+	s.Assert().Equal(codes.Unauthenticated, status.Code(err), "repeated authorization headers must be rejected")
+}
+
+func (s *AuthTestSuite) TestStream_RepeatedAuthorizationHeaderRejected() {
+	md := grpcMetadata.Pairs(
+		"authorization", fmt.Sprintf("bearer %v", commonAuthToken),
+		"authorization", fmt.Sprintf("bearer %v", commonAuthToken),
+	)
+	stream, err := s.Client.PingList(metadata.MD(md).ToOutgoing(s.SimpleCtx()), testpb.GoodPingList)
+	s.Require().NoError(err, "should not fail on establishing the stream")
+	_, err = stream.Recv()
+	s.Require().Error(err, "there must be an error")
+	s.Assert().Equal(codes.Unauthenticated, status.Code(err), "repeated authorization headers must be rejected")
+}
+
 func (s *AuthTestSuite) TestUnary_PassesAuth() {
 	_, err := s.Client.Ping(ctxWithToken(s.SimpleCtx(), "bearer", commonAuthToken), testpb.GoodPing)
 	s.Require().NoError(err, "no error must occur")

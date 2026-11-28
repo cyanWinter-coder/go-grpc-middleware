@@ -31,20 +31,54 @@ type ServiceAuthFuncOverride interface {
 	AuthFuncOverride(ctx context.Context, fullMethodName string) (context.Context, error)
 }
 
+// authenticate generates the call's authentication state, runs the configured
+// auth function and commits at most one result into it.
+//
+// The returned state is stopped by the interceptor once the handler finished,
+// which finalizes the generation phase for any late response. A failure, a late
+// result or a repeated result never replaces an earlier outcome, so at most one
+// result can take effect for the call.
+func authenticate(ctx context.Context, authFunc AuthFunc, override ServiceAuthFuncOverride, fullMethod string) (context.Context, *authState, error) {
+	st := newAuthState(ctx)
+	// Run the auth function on the attempt context: the state is visible to
+	// AuthFromMD, and stopping the attempt cancels whatever the auth function
+	// started from it.
+	ctx = withAuthState(st.ctx, st)
+
+	var newCtx context.Context
+	var err error
+	if override != nil {
+		newCtx, err = override.AuthFuncOverride(ctx, fullMethod)
+	} else {
+		newCtx, err = authFunc(ctx)
+	}
+	if err != nil {
+		st.reject(err)
+		return nil, st, err
+	}
+	if err := st.commit(newCtx); err != nil {
+		return nil, st, err
+	}
+	handlerCtx := st.handlerContext()
+	return handlerCtx, st, nil
+}
+
 // UnaryServerInterceptor returns a new unary server interceptors that performs per-request auth.
 // NOTE(bwplotka): For more complex auth interceptor see https://github.com/grpc/grpc-go/blob/master/authz/grpc_authz_server_interceptors.go.
 func UnaryServerInterceptor(authFunc AuthFunc) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		var newCtx context.Context
-		var err error
+		var override ServiceAuthFuncOverride
 		if overrideSrv, ok := info.Server.(ServiceAuthFuncOverride); ok {
-			newCtx, err = overrideSrv.AuthFuncOverride(ctx, info.FullMethod)
-		} else {
-			newCtx, err = authFunc(ctx)
+			override = overrideSrv
 		}
+		newCtx, st, err := authenticate(ctx, authFunc, override, info.FullMethod)
 		if err != nil {
+			st.stop()
 			return nil, err
 		}
+		// The stop phase runs once the call is over, so no late authentication
+		// result can commit after the handler observed the committed one.
+		defer st.stop()
 		return handler(newCtx, req)
 	}
 }
@@ -53,16 +87,18 @@ func UnaryServerInterceptor(authFunc AuthFunc) grpc.UnaryServerInterceptor {
 // NOTE(bwplotka): For more complex auth interceptor see https://github.com/grpc/grpc-go/blob/master/authz/grpc_authz_server_interceptors.go.
 func StreamServerInterceptor(authFunc AuthFunc) grpc.StreamServerInterceptor {
 	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		var newCtx context.Context
-		var err error
+		var override ServiceAuthFuncOverride
 		if overrideSrv, ok := srv.(ServiceAuthFuncOverride); ok {
-			newCtx, err = overrideSrv.AuthFuncOverride(stream.Context(), info.FullMethod)
-		} else {
-			newCtx, err = authFunc(stream.Context())
+			override = overrideSrv
 		}
+		newCtx, st, err := authenticate(stream.Context(), authFunc, override, info.FullMethod)
 		if err != nil {
+			st.stop()
 			return err
 		}
+		// The stop phase runs once the stream handler returns; the wrapped stream
+		// and its context stay valid until then.
+		defer st.stop()
 		wrapped := middleware.WrapServerStream(stream)
 		wrapped.WrappedContext = newCtx
 		return handler(srv, wrapped)

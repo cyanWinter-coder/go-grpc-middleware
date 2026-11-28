@@ -50,6 +50,18 @@ func TestAuthFromMD(t *testing.T) {
 			msg:     "must not allow multiple authentication methods",
 		},
 		{
+			md:      grpcMetadata.Pairs("authorization", "bearer some_token", "authorization", "bearer some_token"),
+			value:   "",
+			errCode: codes.Unauthenticated,
+			msg:     "must reject repeated authorization headers even when every value is valid",
+		},
+		{
+			md:      grpcMetadata.Pairs("authorization", "bearer some_token", "authorization", ""),
+			value:   "",
+			errCode: codes.Unauthenticated,
+			msg:     "must reject a valid credential followed by an empty repeated header",
+		},
+		{
 			md:      grpcMetadata.Pairs("authorization", ""),
 			value:   "",
 			errCode: codes.Unauthenticated,
